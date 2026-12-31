@@ -1,5 +1,7 @@
 # Server-authoritative agent loop, Anthropic SDK, single-agent per Turn
 
+> The provider choice (Anthropic SDK) is superseded by ADR-0014; the rest stands.
+
 The Interview runs as a server-authoritative loop. A route handler / server action
 owns the Session (Strength Profile, Posture, history, counts). The client renders
 the current Turn and posts the answer back — one Turn per request. Scoring state

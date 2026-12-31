@@ -1,6 +1,12 @@
 import "server-only";
 
-import Anthropic from "@anthropic-ai/sdk";
+import OpenAI from "openai";
+import type {
+  ChatCompletion,
+  ChatCompletionContentPartText,
+  ChatCompletionCreateParamsNonStreaming,
+  ChatCompletionFunctionTool,
+} from "openai/resources/chat/completions";
 import { tribes } from "@/lib/tribes";
 import { isNeutralPhrasing, type TurnPlan } from "./funnel";
 import { getMarkerById, markerCatalog } from "./markers";
@@ -14,10 +20,10 @@ import {
 } from "./types";
 
 /**
- * The scoring agent (ADR-0009): one server-side Claude call per Turn that reads
- * a free-text answer and returns per-tribe Marker deltas via tool-use
- * structured output, plus a proposed next question. Whether that question is
- * actually asked is decided server-side by the Confidence / Stop evaluator.
+ * The scoring agent (ADR-0009): one server-side model call per Turn, routed
+ * through OpenRouter (ADR-0014), that reads a free-text answer and returns
+ * per-tribe Marker deltas via tool-use structured output, plus a proposed next
+ * question. Whether that question is actually asked is decided server-side by the Confidence / Stop evaluator.
  * Scoring is *constrained* (ADR-0003) — the agent may only score by citing
  * catalogued Markers, and `validateScorePayload` reconciles
  * every returned delta against the Marker Catalog so a mislabelled or
@@ -29,84 +35,94 @@ import {
  */
 
 /**
- * Default to the current Opus (the skill's default). Overridable via env for
- * ops without a code change; the model does not affect the scoring contract,
- * which is enforced by `validateScorePayload` regardless of what the model
- * returns.
+ * An OpenRouter model slug (`vendor/model`). Overridable via env for ops without
+ * a code change, to any tool-calling model from any vendor; the model does not
+ * affect the scoring contract, which is enforced by `validateScorePayload`
+ * regardless of what the model returns.
  */
-const MODEL = process.env.INTERVIEW_MODEL ?? "claude-opus-5-5";
+const MODEL = process.env.INTERVIEW_MODEL || "anthropic/claude-opus-5.5";
+
+const OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1";
+
+/** Reasoning tokens count toward this on most models, so leave them headroom. */
+const MAX_TOKENS = 16000;
+
+const SCORE_TOOL_NAME = "score_answer";
 
 /**
  * The structured-output contract: cited Marker deltas, the next question, and —
  * only when the Funnel brief asks for one — a drafted Dilemma (ADR-0008). Every
  * property is required under strict mode, so "no Dilemma" is two empty strings.
  */
-export const SCORE_TOOL: Anthropic.Tool = {
-  name: "score_answer",
-  description:
-    "Record how the participant's answer scores against the Marker Catalog. " +
-    "Emit one entry per Marker whose signal the answer genuinely resonates with; " +
-    "cite the Marker by its exact id. Do not invent Markers or rationale. " +
-    "Also propose the next interview question, and draft a Dilemma only when asked.",
-  strict: true,
-  input_schema: {
-    type: "object",
-    additionalProperties: false,
-    required: ["deltas", "nextQuestion", "dilemma"],
-    properties: {
-      dilemma: {
-        type: "object",
-        additionalProperties: false,
-        required: ["situationA", "situationB"],
-        description:
-          "A forced choice between two concrete, everyday situations, drafted only when " +
-          "the brief asks for one; otherwise leave both situations as empty strings. " +
-          "Never name or hint at a tribe, and make neither option the obviously virtuous one.",
-        properties: {
-          situationA: { type: "string", description: "The first situation, in one or two sentences." },
-          situationB: { type: "string", description: "The second situation, in one or two sentences." },
-        },
-      },
-      nextQuestion: {
-        type: "string",
-        description:
-          "The next open-ended question to ask the participant: neutrally phrased, " +
-          "not leading toward any tribe, and not repeating ground already covered.",
-      },
-      deltas: {
-        type: "array",
-        description: "Zero or more scoring contributions, each citing one Marker.",
-        items: {
+export const SCORE_TOOL: ChatCompletionFunctionTool = {
+  type: "function",
+  function: {
+    name: SCORE_TOOL_NAME,
+    description:
+      "Record how the participant's answer scores against the Marker Catalog. " +
+      "Emit one entry per Marker whose signal the answer genuinely resonates with; " +
+      "cite the Marker by its exact id. Do not invent Markers or rationale. " +
+      "Also propose the next interview question, and draft a Dilemma only when asked.",
+    strict: true,
+    parameters: {
+      type: "object",
+      additionalProperties: false,
+      required: ["deltas", "nextQuestion", "dilemma"],
+      properties: {
+        dilemma: {
           type: "object",
           additionalProperties: false,
-          required: ["markerId", "tribeSlug", "type", "delta", "postureSignal"],
+          required: ["situationA", "situationB"],
+          description:
+            "A forced choice between two concrete, everyday situations, drafted only when " +
+            "the brief asks for one; otherwise leave both situations as empty strings. " +
+            "Never name or hint at a tribe, and make neither option the obviously virtuous one.",
           properties: {
-            markerId: {
-              type: "string",
-              description: "The exact id of the cited Marker from the catalog.",
-            },
-            tribeSlug: {
-              type: "string",
-              description: "The tribe the cited Marker scores toward.",
-            },
-            type: {
-              type: "string",
-              enum: ["strength", "oil", "shadow", "fallLine"],
-              description: "The cited Marker's type.",
-            },
-            delta: {
-              type: "number",
-              description:
-                "Strength contribution, 0 up to the Marker's weight. A matured " +
-                "fall-line still contributes (resonance with the theme is evidence " +
-                "of the tribe); never send a negative delta.",
-            },
-            postureSignal: {
-              type: "string",
-              enum: ["active-shadow", "neutral", "integrated"],
-              description:
-                "Where the answer places the participant on this tribe's fall→oil " +
-                "arc: active-shadow, neutral, or integrated.",
+            situationA: { type: "string", description: "The first situation, in one or two sentences." },
+            situationB: { type: "string", description: "The second situation, in one or two sentences." },
+          },
+        },
+        nextQuestion: {
+          type: "string",
+          description:
+            "The next open-ended question to ask the participant: neutrally phrased, " +
+            "not leading toward any tribe, and not repeating ground already covered.",
+        },
+        deltas: {
+          type: "array",
+          description: "Zero or more scoring contributions, each citing one Marker.",
+          items: {
+            type: "object",
+            additionalProperties: false,
+            required: ["markerId", "tribeSlug", "type", "delta", "postureSignal"],
+            properties: {
+              markerId: {
+                type: "string",
+                description: "The exact id of the cited Marker from the catalog.",
+              },
+              tribeSlug: {
+                type: "string",
+                description: "The tribe the cited Marker scores toward.",
+              },
+              type: {
+                type: "string",
+                enum: ["strength", "oil", "shadow", "fallLine"],
+                description: "The cited Marker's type.",
+              },
+              delta: {
+                type: "number",
+                description:
+                  "Strength contribution, 0 up to the Marker's weight. A matured " +
+                  "fall-line still contributes (resonance with the theme is evidence " +
+                  "of the tribe); never send a negative delta.",
+              },
+              postureSignal: {
+                type: "string",
+                enum: ["active-shadow", "neutral", "integrated"],
+                description:
+                  "Where the answer places the participant on this tribe's fall→oil " +
+                  "arc: active-shadow, neutral, or integrated.",
+              },
             },
           },
         },
@@ -115,14 +131,19 @@ export const SCORE_TOOL: Anthropic.Tool = {
   },
 };
 
+/** OpenRouter's prompt-cache breakpoint, which the OpenAI types don't model. */
+type CacheableTextPart = ChatCompletionContentPartText & {
+  cache_control?: { type: "ephemeral" };
+};
+
 /**
  * The static scoring context — rubric, Marker Catalog, and tribe profiles. It
- * repeats verbatim every Turn, so it is sent as cacheable `system` blocks with a
+ * repeats verbatim every Turn, so it is sent as cacheable system-message parts with a
  * single cache breakpoint on the last block: the whole prefix is written once
  * and read cheaply on later Turns (ADR-0009 prompt caching). The volatile
- * answer goes in `messages`, after the cached prefix.
+ * answer goes in the user message, after the cached prefix.
  */
-export function buildScoringSystem(): Anthropic.TextBlockParam[] {
+export function buildScoringSystem(): CacheableTextPart[] {
   const rubric = [
     "You are the scoring engine for the Tribe Index Interview.",
     "You read one free-text answer and score it against the Marker Catalog below.",
@@ -347,9 +368,13 @@ export function parseDilemma(raw: unknown): Dilemma | null {
 }
 
 /** Lazily constructed so importing this module never requires an API key (builds, tests). */
-let client: Anthropic | null = null;
-function getClient(): Anthropic {
-  return (client ??= new Anthropic());
+let client: OpenAI | null = null;
+function getClient(): OpenAI {
+  if (client) return client;
+  // Checked here because the SDK would otherwise fall back to OPENAI_API_KEY.
+  const apiKey = process.env.OPENROUTER_API_KEY;
+  if (!apiKey) throw new Error("OPENROUTER_API_KEY is not set");
+  return (client = new OpenAI({ baseURL: OPENROUTER_BASE_URL, apiKey }));
 }
 
 /** One scored Turn: validated deltas, the proposed next question, and any drafted Dilemma. */
@@ -372,12 +397,44 @@ export type ScoreAnswer = (input: {
   plan?: TurnPlan;
 }) => Promise<ScoredTurn>;
 
+/** `provider` is OpenRouter's routing extension to the OpenAI request shape. */
+type OpenRouterRequest = ChatCompletionCreateParamsNonStreaming & {
+  provider: { require_parameters: boolean };
+};
+
 /**
- * Score one answer with a single tool-use call. Thinking stays on (the model
- * default) and `tool_choice` is `auto` with the tool named in the prompt —
- * forced tool use is rejected on current models — so the call returns a
- * `score_answer` tool_use block, which `validateScorePayload` turns into
- * catalog-bounded deltas.
+ * The raw `score_answer` payload from a completion. Throws when scoring failed:
+ * OpenRouter can report an upstream error inside a 200, and not every model
+ * reliably calls the tool or honours its schema. An empty `deltas` array is the
+ * way to say "no Marker resonates", so nothing less may pass as a zero Turn.
+ */
+export function extractScorePayload(completion: ChatCompletion): unknown {
+  const choice = completion.choices?.[0];
+  const reason = choice?.finish_reason ?? "no choices returned";
+  const call = choice?.message?.tool_calls?.find(
+    (c) => c.type === "function" && c.function.name === SCORE_TOOL_NAME,
+  );
+  if (call?.type !== "function") {
+    throw new Error(`score_answer tool call missing from model response (${reason})`);
+  }
+
+  let payload: unknown;
+  try {
+    payload = JSON.parse(call.function.arguments);
+  } catch {
+    throw new Error(`score_answer arguments are not valid JSON (${reason})`);
+  }
+  if (!Array.isArray((payload as { deltas?: unknown } | null)?.deltas)) {
+    throw new Error(`score_answer arguments have no deltas array (${reason})`);
+  }
+  return payload;
+}
+
+/**
+ * Score one answer with a single tool-use call. The tool is named in the prompt
+ * rather than forced with `tool_choice`, which some models reject.
+ * `require_parameters` keeps OpenRouter from routing to a provider that would
+ * silently ignore the tool.
  */
 export const scoreAnswer: ScoreAnswer = async ({
   question,
@@ -387,30 +444,24 @@ export const scoreAnswer: ScoreAnswer = async ({
   choice,
   plan,
 }) => {
-  const response = await getClient().messages.create({
+  const request: OpenRouterRequest = {
     model: MODEL,
-    max_tokens: 4096,
-    system: buildScoringSystem(),
+    max_tokens: MAX_TOKENS,
+    provider: { require_parameters: true },
     tools: [SCORE_TOOL],
-    tool_choice: { type: "auto" },
     messages: [
+      { role: "system", content: buildScoringSystem() },
       {
         role: "user",
         content: buildUserPrompt(question, answer, history, { dilemma, choice, plan }),
       },
     ],
-  });
+  };
+  const payload = extractScorePayload(await getClient().chat.completions.create(request));
 
-  const block = response.content.find(
-    (b): b is Anthropic.ToolUseBlock =>
-      b.type === "tool_use" && b.name === SCORE_TOOL.name,
-  );
-  // A text-only reply means scoring failed; an empty-but-valid call is the way
-  // to say "no Marker resonates", so don't let this pass as a silent zero Turn.
-  if (!block) throw new Error("score_answer tool call missing from model response");
   return {
-    deltas: validateScorePayload(block.input),
-    nextQuestion: parseNextQuestion(block.input),
-    dilemma: parseDilemma(block.input),
+    deltas: validateScorePayload(payload),
+    nextQuestion: parseNextQuestion(payload),
+    dilemma: parseDilemma(payload),
   };
 };

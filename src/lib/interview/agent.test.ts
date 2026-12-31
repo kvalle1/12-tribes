@@ -1,12 +1,15 @@
-import { describe, expect, it } from "vitest";
+import type { ChatCompletion } from "openai/resources/chat/completions";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   buildScoringSystem,
   buildUserPrompt,
   buildBrief,
+  extractScorePayload,
   MAX_QUESTION_LENGTH,
   parseDilemma,
   parseNextQuestion,
   SCORE_TOOL,
+  scoreAnswer,
   validateScorePayload,
 } from "./agent";
 import { getMarkerById } from "./markers";
@@ -115,16 +118,16 @@ describe("validateScorePayload", () => {
 
 describe("SCORE_TOOL", () => {
   it("is a strict tool so the structured scoring payload validates (no free-form rationale)", () => {
-    expect(SCORE_TOOL.strict).toBe(true);
-    expect(SCORE_TOOL.input_schema.properties).toHaveProperty("deltas");
+    expect(SCORE_TOOL.function.strict).toBe(true);
+    expect(SCORE_TOOL.function.parameters?.properties).toHaveProperty("deltas");
   });
 
   it("asks the same call to propose the next question (ADR-0009)", () => {
-    expect(SCORE_TOOL.input_schema.required).toContain("nextQuestion");
+    expect(SCORE_TOOL.function.parameters?.required).toContain("nextQuestion");
   });
 
   it("can carry a drafted Dilemma of two situations (ADR-0008)", () => {
-    expect(SCORE_TOOL.input_schema.required).toContain("dilemma");
+    expect(SCORE_TOOL.function.parameters?.required).toContain("dilemma");
   });
 });
 
@@ -256,5 +259,89 @@ describe("buildScoringSystem", () => {
     const cached = blocks.filter((b) => b.cache_control);
     expect(cached).toHaveLength(1);
     expect(blocks[blocks.length - 1].cache_control).toEqual({ type: "ephemeral" });
+  });
+});
+
+/** A completion whose only choice calls `name` with the given raw arguments. */
+function completionCalling(name: string, args: string, finishReason = "tool_calls") {
+  return {
+    choices: [
+      {
+        index: 0,
+        finish_reason: finishReason,
+        message: {
+          role: "assistant",
+          content: null,
+          tool_calls: [{ id: "call_1", type: "function", function: { name, arguments: args } }],
+        },
+      },
+    ],
+  } as unknown as ChatCompletion;
+}
+
+describe("extractScorePayload", () => {
+  it("returns the parsed arguments, accepting an empty deltas array", () => {
+    expect(extractScorePayload(completionCalling("score_answer", '{"deltas":[]}'))).toEqual({
+      deltas: [],
+    });
+  });
+
+  it("throws rather than recording a silent zero Turn when scoring failed", () => {
+    const textOnly = {
+      choices: [{ finish_reason: "stop", message: { role: "assistant", content: "Hi" } }],
+    } as unknown as ChatCompletion;
+    const errorBody = { error: { code: 502, message: "down" } } as unknown as ChatCompletion;
+
+    expect(() => extractScorePayload(textOnly)).toThrow(/missing.*stop/);
+    expect(() => extractScorePayload(errorBody)).toThrow(/no choices/);
+    expect(() => extractScorePayload(completionCalling("other_tool", "{}"))).toThrow(/missing/);
+    expect(() =>
+      extractScorePayload(completionCalling("score_answer", '{"deltas":[', "length")),
+    ).toThrow(/not valid JSON.*length/);
+    expect(() => extractScorePayload(completionCalling("score_answer", "{}"))).toThrow(/no deltas/);
+    expect(() => extractScorePayload(completionCalling("score_answer", "null"))).toThrow(
+      /no deltas/,
+    );
+  });
+});
+
+describe("scoreAnswer", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+  });
+
+  const input = { question: "What drives you?", answer: "Leading people.", history: [] };
+
+  it("refuses to run without an OpenRouter key, even if an OpenAI key is present", async () => {
+    vi.stubEnv("OPENROUTER_API_KEY", "");
+    vi.stubEnv("OPENAI_API_KEY", "openai-key");
+    await expect(scoreAnswer(input)).rejects.toThrow("OPENROUTER_API_KEY is not set");
+  });
+
+  it("sends the tool and cached context to OpenRouter and returns the validated Turn", async () => {
+    vi.stubEnv("OPENROUTER_API_KEY", "test-key");
+    const args = JSON.stringify({
+      deltas: [{ markerId: "judah-fall-power", delta: 99, postureSignal: "neutral" }],
+      nextQuestion: "What happened next?",
+      dilemma: { situationA: "", situationB: "" },
+    });
+    const fetchMock = vi.fn<typeof fetch>(async () =>
+      Response.json(completionCalling("score_answer", args)),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const scored = await scoreAnswer(input);
+
+    const [url, init] = fetchMock.mock.calls[0];
+    const body = JSON.parse(String(init?.body));
+    expect(String(url)).toBe("https://openrouter.ai/api/v1/chat/completions");
+    expect(new Headers(init?.headers).get("authorization")).toBe("Bearer test-key");
+    expect(body.provider).toEqual({ require_parameters: true });
+    expect(body.tools[0].function.name).toBe("score_answer");
+    expect(body.messages[0].content.at(-1).cache_control).toEqual({ type: "ephemeral" });
+    expect(scored.deltas[0].delta).toBe(getMarkerById("judah-fall-power")!.weight);
+    expect(scored.nextQuestion).toBe("What happened next?");
+    expect(scored.dilemma).toBeNull();
   });
 });
