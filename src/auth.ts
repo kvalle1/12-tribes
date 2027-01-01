@@ -3,6 +3,7 @@ import Resend from "next-auth/providers/resend";
 import { DrizzleAdapter } from "@auth/drizzle-adapter";
 import { db } from "@/db";
 import { accounts, sessions, users, verificationTokens } from "@/db/schema";
+import { toPublicSession } from "@/lib/auth/public-session";
 
 /**
  * Auth.js (NextAuth v5) configuration.
@@ -38,8 +39,7 @@ export const { handlers, signIn, signOut, auth } = NextAuth({
     // Expose the id on the session so server code can key the Account's current
     // result to it (ADR-0004).
     session({ session, user }) {
-      if (session.user) session.user.id = user.id;
-      return session;
+      return toPublicSession(session.expires, user);
     },
   },
 });
